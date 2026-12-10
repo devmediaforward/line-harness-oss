@@ -1,11 +1,11 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { api } from '@/lib/api'
 import Header from '@/components/layout/header'
 import FlexPreviewComponent from '@/components/flex-preview'
 import CcPromptButton from '@/components/cc-prompt-button'
-import ImageUploader from '@/components/shared/image-uploader'
+import ImageUploader, { type ImageUploaderValue } from '@/components/shared/image-uploader'
 
 interface Template {
   id: string
@@ -58,6 +58,90 @@ function formatDate(iso: string): string {
   })
 }
 
+// 詳細パネルで選べる種別 (新規作成フォームと同じ 3 種)
+const editableTypes: string[] = ['text', 'flex', 'image']
+
+// 画像テンプレートの中身 ({ originalContentUrl, previewImageUrl } の JSON) を読む。読めなければ null。
+function parseLineImage(content: string): { originalContentUrl: string; previewImageUrl: string } | null {
+  try {
+    const parsed = JSON.parse(content) as { originalContentUrl?: unknown; previewImageUrl?: unknown } | null
+    if (parsed && typeof parsed.originalContentUrl === 'string' && parsed.originalContentUrl) {
+      return {
+        originalContentUrl: parsed.originalContentUrl,
+        previewImageUrl:
+          typeof parsed.previewImageUrl === 'string' && parsed.previewImageUrl
+            ? parsed.previewImageUrl
+            : parsed.originalContentUrl,
+      }
+    }
+  } catch { /* JSON ではない */ }
+  return null
+}
+
+function isHttpsUrl(value: string): boolean {
+  if (!value.startsWith('https://')) return false
+  try {
+    return new URL(value).hostname !== ''
+  } catch {
+    return false
+  }
+}
+
+// 画像の中身を、送る側がそのまま使える形 ({ originalContentUrl, previewImageUrl } の両方入り) に整える。
+// チェックした値と保存する値をそろえるため、画像の保存は必ずこれを通す。
+function normalizeImageContent(content: string): string {
+  const img = parseLineImage(content)
+  return img ? JSON.stringify(img) : content
+}
+
+// 配信のときに {{#if_ref}}…{{/if_ref}} / {{#if_metadata.KEY}}…{{/if_metadata.KEY}} を
+// 展開したあとの Flex を、全部残す場合と全部消す場合の 2 通りで作る (worker の expandVariables と同じ置き換え)。
+// 閉じていない条件ブロックがあれば null。
+function flexAfterConditionals(content: string): string[] | null {
+  if (!/\{\{[#/]if_/.test(content)) return [content]
+  const block = /\{\{#(if_ref|if_metadata\.[^}]+)\}\}([\s\S]*?)\{\{\/\1\}\}/g
+  const kept = content.replace(block, '$2')
+  const removed = content.replace(block, '')
+  if (/\{\{[#/]if_/.test(kept) || /\{\{[#/]if_/.test(removed)) return null
+  const fixCommas = (s: string) => s.replace(/,\s*,/g, ',').replace(/\[\s*,/g, '[').replace(/,\s*\]/g, ']')
+  return [fixCommas(kept), fixCommas(removed)]
+}
+
+function isFlexContents(json: string): boolean {
+  try {
+    const parsed = JSON.parse(json) as { type?: unknown } | null
+    return !!parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed.type === 'bubble' || parsed.type === 'carousel')
+  } catch {
+    return false
+  }
+}
+
+// 保存する前の中身のチェック。送る側 (buildMessage) は画像や Flex の JSON が読めないと
+// 中身の文字をそのままテキストで送ってしまうので、種別と中身が合わない状態では保存させない。
+// strictFlex: 種別を Flex に変えたとき・新規作成のときだけ Flex の形を確かめる (既存の Flex の
+// 編集は今までどおり)。noConditionals: オートメーションで使われている (条件ブロックを展開せずに送る) とき。
+function validateContent(type: string, content: string, strictFlex: boolean, noConditionals = false): string | null {
+  if (type === 'image') {
+    const img = parseLineImage(content)
+    if (!img) return '画像を選んでください'
+    if (!isHttpsUrl(img.originalContentUrl) || !isHttpsUrl(img.previewImageUrl)) {
+      return '画像の URL は https:// で始まる正しい URL にしてください'
+    }
+    return null
+  }
+  if (!content.trim()) return '内容を空にはできません'
+  if (type === 'flex' && strictFlex) {
+    const expanded = flexAfterConditionals(content)
+    if (!expanded) return 'Flex の条件ブロック ({{#if_…}} … {{/if_…}}) が閉じていません'
+    // オートメーションは展開前のまま、自動返信・シナリオは展開後で送るので、共用なら両方とも確かめる
+    const variants = noConditionals ? [content, ...expanded] : expanded
+    if (!variants.every(isFlexContents)) {
+      return 'Flex の JSON が正しくありません ("type": "bubble" か "carousel" の形にしてください)'
+    }
+  }
+  return null
+}
+
 const ccPrompts = [
   {
     title: 'テンプレート作成',
@@ -92,7 +176,22 @@ export default function TemplatesPage() {
   const [drawerError, setDrawerError] = useState<string | null>(null)
   const [editContent, setEditContent] = useState<string | null>(null)
   const [editName, setEditName] = useState<string | null>(null)
+  const [editType, setEditType] = useState<string | null>(null)
+  const [editError, setEditError] = useState('')
   const [savingEdit, setSavingEdit] = useState(false)
+  const [usagesFailed, setUsagesFailed] = useState(false)
+  // 編集のひと区切りの番号。パネルを開き直す・種別を変える・キャンセル・保存完了で進める。
+  // 画像アップロードや保存のように後から結果が返る処理は、始めたときの番号が今と同じときだけ反映する
+  // (種別を戻した後や別のテンプレートを開いた後に、古い結果で下書きや表示を書き換えないため)。
+  // editSessionRef が今の番号 (非同期の結果の照合用)、editSession は描画用の写し。
+  const [editSession, setEditSession] = useState(0)
+  const editSessionRef = useRef(0)
+  // 保存の途中か (画像アップローダーの結果を保存中は受け付けないため。state だと古い描画の値を見るので ref)
+  const savingEditRef = useRef(false)
+  const nextEditSession = () => {
+    editSessionRef.current += 1
+    setEditSession(editSessionRef.current)
+  }
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -115,12 +214,13 @@ export default function TemplatesPage() {
 
   // Drawer fetch
   useEffect(() => {
-    if (!drawerId) { setDrawerData(null); setDrawerError(null); setScenarioStepUsages([]); return }
+    if (!drawerId) { setDrawerData(null); setDrawerError(null); setScenarioStepUsages([]); setUsagesFailed(false); return }
     let cancelled = false
     setDrawerLoading(true)
     setDrawerError(null)
     setDrawerData(null)
     setScenarioStepUsages([])
+    setUsagesFailed(false)
     Promise.all([
       api.templates.get(drawerId),
       api.templates.usages(drawerId).catch(() => null),
@@ -133,6 +233,9 @@ export default function TemplatesPage() {
       }
       if (usagesRes && usagesRes.success) {
         setScenarioStepUsages(usagesRes.data.scenarioSteps)
+      } else {
+        // シナリオでの使用箇所が分からない (0 件とは限らない)
+        setUsagesFailed(true)
       }
     }).catch((err) => {
       if (cancelled) return
@@ -144,7 +247,15 @@ export default function TemplatesPage() {
   }, [drawerId])
 
   // reset edits when drawer changes
-  useEffect(() => { setEditContent(null); setEditName(null) }, [drawerId])
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- nextEditSession は ref と setState だけを使う
+  useEffect(() => { setEditContent(null); setEditName(null); setEditType(null); setEditError(''); nextEditSession() }, [drawerId])
+
+  // 詳細パネルで今編集している種別と、その使用箇所の数
+  const editingType = editType ?? drawerData?.messageType ?? 'text'
+  const typeChanged = drawerData !== null && editType !== null && editType !== drawerData.messageType
+  const drawerUsageCount = drawerData
+    ? drawerData.usedBy.autoReplies.length + drawerData.usedBy.automations.length + scenarioStepUsages.length
+    : 0
 
   const filteredTemplates = templates.filter((t) => {
     if (typeFilter === 'all') return true
@@ -155,10 +266,15 @@ export default function TemplatesPage() {
   const handleCreate = async () => {
     if (!form.name.trim()) { setFormError('テンプレート名を入力してください'); return }
     if (!form.messageContent.trim()) { setFormError('メッセージ内容を入力してください'); return }
+    // タイプと内容が合っているかを確かめる
+    const contentError = validateContent(form.messageType, form.messageContent, true)
+    if (contentError) { setFormError(contentError); return }
     setSaving(true)
     setFormError('')
     try {
-      const res = await api.templates.create(form)
+      const res = await api.templates.create(
+        form.messageType === 'image' ? { ...form, messageContent: normalizeImageContent(form.messageContent) } : form,
+      )
       if (res.success) {
         setShowCreate(false)
         setForm({ name: '', category: 'general', messageType: 'text', messageContent: '' })
@@ -173,31 +289,114 @@ export default function TemplatesPage() {
     }
   }
 
-  const handleSaveEdit = async () => {
+  const handleTypeChange = (next: string) => {
     if (!drawerData) return
-    if (editContent !== null && !editContent.trim()) {
-      setError('内容を空にはできません')
+    setEditError('')
+    nextEditSession()
+    if (next === drawerData.messageType) {
+      // 元の種別に戻したら、中身も保存済みの内容に戻す
+      setEditType(null)
+      setEditContent(null)
       return
     }
+    setEditType(next)
+    // 種別が変わると中身の形も変わる (テキスト ↔ JSON) ので、新しい種別の中身は空から入れ直す
+    setEditContent('')
+  }
+
+  const cancelEdit = () => {
+    nextEditSession()
+    setEditContent(null)
+    setEditName(null)
+    setEditType(null)
+    setEditError('')
+  }
+
+  // 画像アップローダーの結果を下書きに入れる。アップロードを始めたときの編集の区切り
+  // (この関数を作った描画のときの editSession) が今と違えば、古い結果なので捨てる。
+  const makeImageChangeHandler = (session: number) => (v: ImageUploaderValue | null) => {
+    if (session !== editSessionRef.current || savingEditRef.current) return
+    setEditError('')
+    setEditContent(
+      v?.mode === 'line-image'
+        ? JSON.stringify({ originalContentUrl: v.originalContentUrl, previewImageUrl: v.previewImageUrl })
+        : '',
+    )
+  }
+
+  const handleSaveEdit = async () => {
+    if (!drawerData || savingEdit) return
+    const session = editSessionRef.current
+    const templateId = drawerData.id
+    setEditError('')
     if (editName !== null && !editName.trim()) {
-      setError('名前を空にはできません')
+      setEditError('名前を空にはできません')
       return
+    }
+    const contentEdited = editContent !== null || typeChanged
+    if (contentEdited) {
+      const contentError = validateContent(
+        editingType,
+        editContent ?? drawerData.messageContent,
+        typeChanged,
+        drawerData.usedBy.automations.length > 0,
+      )
+      if (contentError) {
+        setEditError(contentError)
+        return
+      }
+    }
+    if (typeChanged && (drawerUsageCount > 0 || usagesFailed)) {
+      const label = messageTypeLabels[editingType] ?? editingType
+      const where = usagesFailed
+        ? '使用箇所の一部を読み込めませんでした。どこかで使われている場合、'
+        : `このテンプレートは ${drawerUsageCount} か所で使われています。`
+      if (!confirm(`${where}種別を「${label}」に変えると、次に送るメッセージからすぐに反映されます。保存しますか？`)) return
     }
     setSavingEdit(true)
+    savingEditRef.current = true
     try {
       const updates: Record<string, string> = {}
-      if (editContent !== null) updates.messageContent = editContent
+      // 中身を変えるときは、種別と中身をいつも 1 回の更新でまとめて送る。別のタブで種別が
+      // 変えられていても、種別と中身が食い違った組み合わせを DB に残さないため。
+      if (contentEdited) {
+        const content = editContent ?? drawerData.messageContent
+        updates.messageType = editingType
+        updates.messageContent = editingType === 'image' ? normalizeImageContent(content) : content
+      }
       if (editName !== null) updates.name = editName
-      await api.templates.update(drawerData.id, updates)
-      const r = await api.templates.get(drawerData.id)
-      if (r.success && r.data) setDrawerData(r.data)
-      setEditContent(null)
-      setEditName(null)
-      load()
+      const res = await api.templates.update(templateId, updates)
+      // 保存できたら一覧はいつでも読み直す
+      if (res.success) load()
+      // 保存中に別のテンプレートを開いた・パネルを閉じたときは、結果をこのパネルに反映しない
+      if (session !== editSessionRef.current) return
+      if (!res.success) {
+        setEditError(res.error ?? '更新に失敗しました')
+        return
+      }
+      // ここで保存は済んでいる。先に PUT の結果 (種別・中身・名前) をパネルに入れてから下書きを消す。
+      // こうすると、下書きを消したあとに古い種別の入力欄が出る瞬間が無い。
+      const saved = res.data
+      setDrawerData((prev) => (prev && prev.id === templateId
+        ? { ...prev, name: saved.name, category: saved.category, messageType: saved.messageType, messageContent: saved.messageContent }
+        : prev))
+      cancelEdit()
+      // 更新日などを読み直す。表示の更新だけなので、失敗しても「失敗」とは出さない (再送を防ぐ)。
+      // その間に種別の変更・キャンセル・別のテンプレートを開くなどがあれば、古い結果として捨てる。
+      const afterSave = editSessionRef.current
+      try {
+        const r = await api.templates.get(templateId)
+        if (r.success && r.data && afterSave === editSessionRef.current) {
+          const fresh = r.data
+          setDrawerData((prev) => (prev && prev.id === templateId ? fresh : prev))
+        }
+      } catch { /* 表示の更新だけ失敗。PUT の結果はもう入っている */ }
     } catch {
-      setError('更新に失敗しました')
+      if (session === editSessionRef.current) setEditError('更新に失敗しました')
+    } finally {
+      savingEditRef.current = false
+      setSavingEdit(false)
     }
-    setSavingEdit(false)
   }
 
   const handleDelete = async (id: string, usageCount: number) => {
@@ -288,7 +487,8 @@ export default function TemplatesPage() {
               <select
                 className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-green-500 bg-white"
                 value={form.messageType}
-                onChange={(e) => setForm({ ...form, messageType: e.target.value })}
+                // タイプが変わると内容の形も変わるので、前の内容は消して入れ直してもらう
+                onChange={(e) => setForm({ ...form, messageType: e.target.value, messageContent: '' })}
               >
                 <option value="text">テキスト</option>
                 <option value="flex">Flex</option>
@@ -301,27 +501,17 @@ export default function TemplatesPage() {
                 <ImageUploader
                   mode="line-image"
                   value={(() => {
-                    try {
-                      const parsed = JSON.parse(form.messageContent) as { originalContentUrl?: string; previewImageUrl?: string }
-                      if (parsed.originalContentUrl) {
-                        return {
-                          mode: 'line-image' as const,
-                          originalContentUrl: parsed.originalContentUrl,
-                          previewImageUrl: parsed.previewImageUrl ?? parsed.originalContentUrl,
-                        }
-                      }
-                    } catch { /* ignore */ }
-                    return null
+                    const img = parseLineImage(form.messageContent)
+                    return img ? { mode: 'line-image' as const, ...img } : null
                   })()}
                   onChange={(v) => {
-                    if (v?.mode === 'line-image') {
-                      setForm((prev) => ({ ...prev, messageContent: JSON.stringify({
-                        originalContentUrl: v.originalContentUrl,
-                        previewImageUrl: v.previewImageUrl,
-                      }) }))
-                    } else {
-                      setForm((prev) => ({ ...prev, messageContent: '' }))
-                    }
+                    // アップロード中にタイプを変えた場合、遅れて届いた画像は入れない
+                    setForm((prev) => (prev.messageType !== 'image' ? prev : {
+                      ...prev,
+                      messageContent: v?.mode === 'line-image'
+                        ? JSON.stringify({ originalContentUrl: v.originalContentUrl, previewImageUrl: v.previewImageUrl })
+                        : '',
+                    }))
                   }}
                   label="テンプレート画像"
                 />
@@ -451,6 +641,7 @@ export default function TemplatesPage() {
                     type="text"
                     autoFocus
                     value={editName}
+                    readOnly={savingEdit}
                     onChange={(e) => setEditName(e.target.value)}
                     className="flex-1 border border-gray-300 rounded px-2 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-green-500"
                   />
@@ -520,33 +711,83 @@ export default function TemplatesPage() {
                   </div>
                 </div>
 
-                {/* Edit JSON / content */}
+                {/* Edit type */}
                 <div>
-                  <h4 className="text-[11px] font-medium text-gray-500 mb-1.5 uppercase tracking-wide">内容 / JSON 編集</h4>
-                  <textarea
-                    rows={drawerData.messageType === 'flex' ? 12 : 4}
-                    className="w-full border border-gray-300 rounded-lg px-3 py-2 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-green-500 resize-y"
-                    value={editContent ?? drawerData.messageContent}
-                    onChange={(e) => setEditContent(e.target.value)}
-                  />
+                  <h4 className="text-[11px] font-medium text-gray-500 mb-1.5 uppercase tracking-wide">種別</h4>
+                  <select
+                    className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-green-500 bg-white disabled:opacity-50"
+                    value={editingType}
+                    onChange={(e) => handleTypeChange(e.target.value)}
+                    disabled={savingEdit}
+                  >
+                    {editableTypes.map((t) => (
+                      <option key={t} value={t}>{messageTypeLabels[t] ?? t}</option>
+                    ))}
+                    {!editableTypes.includes(drawerData.messageType) && (
+                      <option value={drawerData.messageType}>
+                        {messageTypeLabels[drawerData.messageType] ?? drawerData.messageType}
+                      </option>
+                    )}
+                  </select>
+                  {typeChanged && (
+                    <p className="mt-1.5 text-[10px] text-amber-700">
+                      種別を変えると、中身は新しく入れ直しになります。保存するまでは今の内容のまま届きます。
+                      {drawerUsageCount > 0 && ` 保存すると、使用箇所 (${drawerUsageCount} か所) にすぐ反映されます。`}
+                    </p>
+                  )}
                 </div>
 
-                {(editContent !== null || editName !== null) && (
-                  <div className="flex gap-2">
-                    <button
-                      onClick={handleSaveEdit}
-                      disabled={savingEdit}
-                      className="px-3 py-1.5 text-xs font-medium text-white rounded-md disabled:opacity-50"
-                      style={{ backgroundColor: '#06C755' }}
-                    >
-                      {savingEdit ? '保存中...' : '保存'}
-                    </button>
-                    <button
-                      onClick={() => { setEditContent(null); setEditName(null) }}
-                      className="px-3 py-1.5 text-xs font-medium text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-md"
-                    >
-                      キャンセル
-                    </button>
+                {/* Edit JSON / content */}
+                <div>
+                  <h4 className="text-[11px] font-medium text-gray-500 mb-1.5 uppercase tracking-wide">
+                    {editingType === 'image' ? '画像' : '内容 / JSON 編集'}
+                  </h4>
+                  {editingType === 'image' ? (
+                    // 保存中は画像を変えられないようにする (変えても保存に入らず消えるため)
+                    // inert: クリックだけでなく Tab での移動・貼り付けも止める
+                    <div className={savingEdit ? 'pointer-events-none opacity-50' : undefined} inert={savingEdit}>
+                      <ImageUploader
+                        key={`${drawerData.id}:${editSession}`}
+                        mode="line-image"
+                        value={(() => {
+                          const img = parseLineImage(editContent ?? drawerData.messageContent)
+                          return img ? { mode: 'line-image' as const, ...img } : null
+                        })()}
+                        onChange={makeImageChangeHandler(editSession)}
+                      />
+                    </div>
+                  ) : (
+                    <textarea
+                      rows={editingType === 'flex' ? 12 : 4}
+                      className="w-full border border-gray-300 rounded-lg px-3 py-2 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-green-500 resize-y read-only:bg-gray-50"
+                      placeholder={editingType === 'flex' ? '{"type":"bubble","body":...}' : 'メッセージ内容'}
+                      value={editContent ?? drawerData.messageContent}
+                      readOnly={savingEdit}
+                      onChange={(e) => { setEditError(''); setEditContent(e.target.value) }}
+                    />
+                  )}
+                </div>
+
+                {(editContent !== null || editName !== null || editType !== null) && (
+                  <div className="space-y-2">
+                    {editError && <p className="text-xs text-red-600">{editError}</p>}
+                    <div className="flex gap-2">
+                      <button
+                        onClick={handleSaveEdit}
+                        disabled={savingEdit}
+                        className="px-3 py-1.5 text-xs font-medium text-white rounded-md disabled:opacity-50"
+                        style={{ backgroundColor: '#06C755' }}
+                      >
+                        {savingEdit ? '保存中...' : '保存'}
+                      </button>
+                      <button
+                        onClick={cancelEdit}
+                        disabled={savingEdit}
+                        className="px-3 py-1.5 text-xs font-medium text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-md disabled:opacity-50"
+                      >
+                        キャンセル
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -555,8 +796,11 @@ export default function TemplatesPage() {
                   <h4 className="text-[11px] font-medium text-gray-500 mb-1.5 uppercase tracking-wide">
                     使用箇所 ({drawerData.usedBy.autoReplies.length + drawerData.usedBy.automations.length + scenarioStepUsages.length})
                   </h4>
+                  {usagesFailed && (
+                    <p className="mb-1.5 text-[11px] text-amber-700">⚠ シナリオでの使用箇所を読み込めませんでした (下の数に入っていない可能性があります)</p>
+                  )}
                   {(drawerData.usedBy.autoReplies.length === 0 && drawerData.usedBy.automations.length === 0 && scenarioStepUsages.length === 0) ? (
-                    <p className="text-[11px] text-gray-400 italic">どこからも使用されていません</p>
+                    !usagesFailed && <p className="text-[11px] text-gray-400 italic">どこからも使用されていません</p>
                   ) : (
                     <>
                       <ul className="space-y-1.5 text-xs">
