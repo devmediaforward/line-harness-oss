@@ -306,12 +306,16 @@ trackedLinks.get('/t/:linkId', async (c) => {
   const useAppRedirect = isAppLinkDomain(link.original_url);
 
   // If no user ID yet, check if this is LINE's in-app browser → redirect to LIFF for identification
+  // 寄り道するのは本人の特定が要るリンク（タグ付与・シナリオ登録あり）だけ。回数を数える
+  // だけのリンクは LIFF を通さない（同意画面で離脱する・LIFF 側の不調に予約が巻き込まれる）。
+  // nl=1 は「LIFF で特定できずに戻ってきた」印。もう一度飛ばすと無限ループになる。
   // Skip LIFF redirect for app-link domains (they'll come from Safari via externalBrowser)
   //
   // LIFF はリンクを所有するアカウントのものを使う。グローバル env.LIFF_URL 固定だと
   // 他アカウントの友だちに①の同意画面が出る（未同意チャネルの LIFF に飛ぶため）。
   const isLineApp = /\bLine\b/i.test(ua);
-  if (!useAppRedirect && !lineUserId && !friendId && isLineApp) {
+  const needsIdentity = Boolean(link.tag_id || link.scenario_id) && c.req.query('nl') !== '1';
+  if (needsIdentity && !useAppRedirect && !lineUserId && !friendId && isLineApp) {
     let liffBase: string | null = null;
     const account = await resolveLinkAccount(c.env.DB, link);
     const liffId = (account?.liff_id as string | null | undefined) ?? null;
