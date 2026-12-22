@@ -49,6 +49,23 @@ export type AffiliateOffer = {
   createdAt: string
 }
 
+/** Tracked link as returned by /api/tracked-links */
+export type TrackedLinkItem = {
+  id: string
+  name: string
+  originalUrl: string
+  trackingUrl: string
+  tagId: string | null
+  scenarioId: string | null
+  introTemplateId: string | null
+  rewardTemplateId: string | null
+  isActive: boolean
+  clickCount: number
+  ogTitle: string | null
+  createdAt: string
+  updatedAt: string
+}
+
 /** Approval queue row as returned by /api/conversions/approvals */
 export type ConversionApprovalItem = {
   eventId: string
@@ -1407,25 +1424,12 @@ export const api = {
   // 同ページから参照する。Worker の applyRefAttribution は entry_routes → tracked_links
   // の順でフォールバックするので、tracked_links 登録済み ref は実際にはシナリオ発火している。
   trackedLinks: {
-    list: () =>
-      fetchApi<
-        ApiResponse<
-          Array<{
-            id: string
-            name: string
-            originalUrl: string
-            trackingUrl: string
-            tagId: string | null
-            scenarioId: string | null
-            introTemplateId: string | null
-            rewardTemplateId: string | null
-            isActive: boolean
-            clickCount: number
-            createdAt: string
-            updatedAt: string
-          }>
-        >
-      >('/api/tracked-links'),
+    list: () => fetchApi<ApiResponse<TrackedLinkItem[]>>('/api/tracked-links'),
+    create: (data: { name: string; originalUrl: string; ogTitle?: string; lineAccountId?: string }) =>
+      fetchApi<ApiResponse<TrackedLinkItem>>('/api/tracked-links', {
+        method: 'POST',
+        body: JSON.stringify(data),
+      }),
   },
   pools: {
     list: () => fetchApi<ApiResponse<TrafficPool[]>>('/api/traffic-pools'),

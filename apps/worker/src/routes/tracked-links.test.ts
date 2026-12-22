@@ -112,7 +112,9 @@ beforeEach(() => {
 
 describe('GET /t/:linkId — per-account LIFF resolution', () => {
   test('link owned by an account redirects LINE in-app clicks to that account LIFF', async () => {
-    dbMocks.getTrackedLinkByIdOrShortCode.mockResolvedValue(makeLink({ line_account_id: 'acc-1b' }));
+    dbMocks.getTrackedLinkByIdOrShortCode.mockResolvedValue(
+      makeLink({ line_account_id: 'acc-1b', tag_id: 'tag-1' }),
+    );
     const env = {
       DB: makeDb({ accounts: [{ id: 'acc-1b', liff_id: '2009668520-YghzbHx9' }] }),
       LIFF_URL: 'https://liff.line.me/2009554425-4IMBmLQ9',
@@ -141,7 +143,7 @@ describe('GET /t/:linkId — per-account LIFF resolution', () => {
   });
 
   test('falls back to env.LIFF_URL when no owning account is resolvable', async () => {
-    dbMocks.getTrackedLinkByIdOrShortCode.mockResolvedValue(makeLink());
+    dbMocks.getTrackedLinkByIdOrShortCode.mockResolvedValue(makeLink({ tag_id: 'tag-1' }));
     const env = {
       DB: makeDb({}),
       LIFF_URL: 'https://liff.line.me/2009554425-4IMBmLQ9',
@@ -153,7 +155,7 @@ describe('GET /t/:linkId — per-account LIFF resolution', () => {
   });
 
   test('account without liff_id falls back to env.LIFF_URL', async () => {
-    dbMocks.getTrackedLinkByIdOrShortCode.mockResolvedValue(makeLink({ line_account_id: 'acc-x' }));
+    dbMocks.getTrackedLinkByIdOrShortCode.mockResolvedValue(makeLink({ line_account_id: 'acc-x', tag_id: 'tag-1' }));
     const env = {
       DB: makeDb({ accounts: [{ id: 'acc-x', liff_id: null }] }),
       LIFF_URL: 'https://liff.line.me/2009554425-4IMBmLQ9',
@@ -208,7 +210,7 @@ describe('GET /t/:linkId — short codes', () => {
 
   test('LINE in-app LIFF round-trip keeps the same /t identifier', async () => {
     dbMocks.getTrackedLinkByIdOrShortCode.mockResolvedValue(
-      makeLink({ id: 'uuid-link-1', short_code: 'Ab3xY9k', line_account_id: 'acc-1b' }),
+      makeLink({ id: 'uuid-link-1', short_code: 'Ab3xY9k', line_account_id: 'acc-1b', scenario_id: 'scn-1' }),
     );
     const env = {
       DB: makeDb({ accounts: [{ id: 'acc-1b', liff_id: '2009668520-YghzbHx9' }] }),
@@ -220,5 +222,54 @@ describe('GET /t/:linkId — short codes', () => {
     expect(res.headers.get('location')).toContain(
       encodeURIComponent('https://worker.example.com/t/Ab3xY9k'),
     );
+  });
+});
+
+describe('GET /t/:linkId — LIFF only for links that need identification', () => {
+  const env = () => ({
+    DB: makeDb({ accounts: [{ id: 'acc-1b', liff_id: '2009668520-YghzbHx9' }] }),
+    LIFF_URL: 'https://liff.line.me/2009554425-4IMBmLQ9',
+    WORKER_URL: 'https://worker.example.com',
+  });
+
+  test('count-only link goes straight to the original URL (with fragment) and records one click', async () => {
+    const url = 'https://bpl.salonpos-net.com/e-reserve/65VJ102/#/home';
+    dbMocks.getTrackedLinkByIdOrShortCode.mockResolvedValue(
+      makeLink({ original_url: url, line_account_id: 'acc-1b' }),
+    );
+    const e = env();
+    const res = await request(e, LINE_UA);
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe(url);
+    expect(dbMocks.recordLinkClick).toHaveBeenCalledTimes(1);
+    expect(dbMocks.recordLinkClick).toHaveBeenCalledWith(e.DB, 'link-1', null);
+  });
+
+  test('LIFF round-trip does not record the click (no double counting)', async () => {
+    dbMocks.getTrackedLinkByIdOrShortCode.mockResolvedValue(
+      makeLink({ line_account_id: 'acc-1b', tag_id: 'tag-1' }),
+    );
+    const res = await request(env(), LINE_UA);
+    expect(res.headers.get('location')!.startsWith('https://liff.line.me/')).toBe(true);
+    expect(dbMocks.recordLinkClick).not.toHaveBeenCalled();
+  });
+
+  test('nl=1 skips LIFF and records one anonymous click', async () => {
+    dbMocks.getTrackedLinkByIdOrShortCode.mockResolvedValue(
+      makeLink({ line_account_id: 'acc-1b', tag_id: 'tag-1' }),
+    );
+    const e = env();
+    const res = await request(e, LINE_UA, '/t/link-1?nl=1');
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe('https://example.com/lp');
+    expect(dbMocks.recordLinkClick).toHaveBeenCalledTimes(1);
+    expect(dbMocks.recordLinkClick).toHaveBeenCalledWith(e.DB, 'link-1', null);
+  });
+
+  test('LINE link-preview bot is not recorded', async () => {
+    dbMocks.getTrackedLinkByIdOrShortCode.mockResolvedValue(makeLink());
+    const res = await request(env(), 'facebookexternalhit/1.1;line-poker/1.0');
+    expect(res.status).toBe(200);
+    expect(dbMocks.recordLinkClick).not.toHaveBeenCalled();
   });
 });
