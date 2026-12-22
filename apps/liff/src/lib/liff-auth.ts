@@ -32,6 +32,11 @@ export function getLineUserId(): string {
   return _lineUserId;
 }
 
+/** 未ログインのときに例外にせず null で知りたい呼び出し元向け。 */
+export function getLineUserIdOrNull(): string | null {
+  return _lineUserId;
+}
+
 export function getIdToken(): string {
   if (!_idToken) throw new Error('LIFF not initialized or id_token not available');
   return _idToken;

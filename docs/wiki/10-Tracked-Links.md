@@ -13,22 +13,29 @@ L社の「URLクリック計測」に相当する機能。
 ## アーキテクチャ (v0.4.0)
 
 ```
-[LINEアプリ内]
-友だち → /t/:linkId → User-Agent検知(LINE) → LIFF経由 → ?lu=lineUserId付与
+[LINEアプリ内・回数を数えるだけのリンク（tag / scenario なし）]
+友だち → /t/:linkId → 302リダイレクト → オリジナルURL
+                          ↓ (waitUntil非同期)
+                     クリック記録(friendId=null)
+
+[LINEアプリ内・tag / scenario 付きのリンク]
+友だち → /t/:linkId → LIFF経由 → ?lu=lineUserId付与
   → /t/:linkId?lu=xxx → friendId解決 → 302リダイレクト → オリジナルURL
                           ↓ (waitUntil非同期)
                      クリック記録(ユーザー特定済み)
                      タグ付与 / シナリオ登録
+  ※ LIFF で特定できなければ ?nl=1 で戻り、friendId=null で記録してリダイレクト
 
 [PCブラウザ]
-友だち → /t/:linkId → User-Agent検知(PC) → 302リダイレクト → オリジナルURL
+友だち → /t/:linkId → 302リダイレクト → オリジナルURL
                           ↓ (waitUntil非同期)
                      クリック記録(friendId=null)
 ```
 
-- **LINEアプリ**: LIFF SDK でユーザーを自動特定、`friendDisplayName` 付きで記録
+- **LINEアプリ**: 本人の特定が要るリンク（tag / scenario 付き）だけ LIFF を通して `friendDisplayName` 付きで記録
 - **PCブラウザ**: ログイン不要で直リダイレクト、クリック数のみ記録
 - リダイレクトは即座に返し、副作用は `waitUntil` で非同期実行
+- 管理画面の「分析 → 計測リンク」で、リンクの発行・URL のコピー・タップ数の確認ができる
 
 ### URL自動追跡 (v0.4.0)
 
@@ -93,8 +100,9 @@ https://go.example.com/t/{code}          ← 短縮ドメイン設定時（v0.18
 1. `GET /t/:linkId` にアクセス
 2. DBからトラッキングリンク情報を取得
 3. リンクが存在しないまたは無効 → 404
-4. **即座に302リダイレクト**を返す
-5. `waitUntil` で非同期に以下を実行:
+4. LINE アプリ内で `lu` / `f` が無く、`tag_id` か `scenario_id` を持つリンク（`nl=1` なし）→ LIFF へ 302（ここでは記録しない）
+5. それ以外は**即座に302リダイレクト**を返す
+6. `waitUntil` で非同期に以下を実行:
    - `link_clicks` にクリック記録を挿入
    - `tracked_links.click_count` をインクリメント
    - `f` パラメータがある場合:
